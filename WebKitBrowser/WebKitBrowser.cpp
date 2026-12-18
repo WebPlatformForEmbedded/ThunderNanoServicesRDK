@@ -508,10 +508,11 @@ namespace WebKitBrowser {
     public:
         MemoryObserverImpl(const RPC::IRemoteConnection* connection)
             : _main(connection == nullptr ? Core::ProcessInfo().Id() : connection->RemoteId())
-            , _children(_main.Id())
+            , _children()
             , _startTime(connection == nullptr ? (TimePoint::min()) : (SteadyClock::now() + std::chrono::seconds(TYPICAL_STARTUP_TIME)))
             , _adminLock()
         {
+            Refresh();
         }
         ~MemoryObserverImpl() override = default;
 
@@ -524,22 +525,12 @@ namespace WebKitBrowser {
 
             if (_startTime != TimePoint::min()) {
 
-                _adminLock.Lock();
-
-                if (_children.Count() < RequiredChildren) {
-                    _children = Core::ProcessInfo::Iterator(_main.Id());
-                }
-
-                Core::ProcessInfo::Iterator children(_children);
-
-                _adminLock.Unlock();
+                const std::list<pid_t> children(Children(RefreshMode::INCOMPLETE));
 
                 result = _main.Resident();
 
-                children.Reset();
-
-                while (children.Next() == true) {
-                    result += children.Current().Resident();
+                for (const pid_t child : children) {
+                    result += Core::ProcessInfo(child).Resident();
                 }
             }
 
@@ -551,22 +542,12 @@ namespace WebKitBrowser {
 
             if (_startTime != TimePoint::min()) {
 
-                _adminLock.Lock();
-
-                if (_children.Count() < RequiredChildren) {
-                    _children = Core::ProcessInfo::Iterator(_main.Id());
-                }
-
-                Core::ProcessInfo::Iterator children(_children);
-
-                _adminLock.Unlock();
+                const std::list<pid_t> children(Children(RefreshMode::INCOMPLETE));
 
                 result = _main.Allocated();
 
-                children.Reset();
-
-                while (children.Next() == true) {
-                    result += children.Current().Allocated();
+                for (const pid_t child : children) {
+                    result += Core::ProcessInfo(child).Allocated();
                 }
             }
 
@@ -577,21 +558,12 @@ namespace WebKitBrowser {
             uint32_t result(0);
 
             if (_startTime != TimePoint::min()) {
-                _adminLock.Lock();
-                if (_children.Count() < RequiredChildren) {
-                    _children = Core::ProcessInfo::Iterator(_main.Id());
-                }
-
-                Core::ProcessInfo::Iterator children(_children);
-
-                _adminLock.Unlock();
+                const std::list<pid_t> children(Children(RefreshMode::INCOMPLETE));
 
                 result = _main.Shared();
 
-                children.Reset();
-
-                while (children.Next() == true) {
-                    result += children.Current().Shared();
+                for (const pid_t child : children) {
+                    result += Core::ProcessInfo(child).Shared();
                 }
             }
 
@@ -600,10 +572,7 @@ namespace WebKitBrowser {
         uint8_t Processes() const override
         {
             // Refresh the children list !!!
-            _adminLock.Lock();
-            _children = Core::ProcessInfo::Iterator(_main.Id());
-            uint32_t nbrchildren = _children.Count();
-            _adminLock.Unlock();
+            const uint32_t nbrchildren = static_cast<uint32_t>(Children(RefreshMode::ALWAYS).size());
 
             return ((_startTime == TimePoint::min()) || (_main.IsActive() == true) ? 1 : 0) + nbrchildren;
         }
@@ -617,24 +586,19 @@ namespace WebKitBrowser {
                 // In the end we check if all bits are 0, what means all mandatory processes are still running.
                 requiredProcesses = (0xFFFFFFFF >> (32 - RequiredChildren));
 
-                _adminLock.Lock();
-                if (_children.Count() < RequiredChildren) {
-                    // Refresh the children list !!!
-                    _children = Core::ProcessInfo::Iterator(_main.Id());
-                }
-                Core::ProcessInfo::Iterator children(_children);
-                _adminLock.Unlock();
+                const std::list<pid_t> children(Children(RefreshMode::INCOMPLETE));
 
                 //!< If there are less children than in the the mandatoryProcesses struct, we are done and return false.
-                if (children.Count() >= RequiredChildren) {
+                if (children.size() >= RequiredChildren) {
 
-                    children.Reset();
+                    std::list<pid_t>::const_iterator index(children.cbegin());
 
                     //!< loop over all child processes as long as we are operational.
-                    while ((requiredProcesses != 0) && (true == children.Next())) {
+                    while ((requiredProcesses != 0) && (index != children.cend())) {
 
+                        const Core::ProcessInfo child(*index);
                         uint8_t count(0);
-                        string name(children.Current().Name());
+                        string name(child.Name());
 
                         while ((count < RequiredChildren) && (name != mandatoryProcesses[count])) {
                             ++count;
@@ -642,9 +606,11 @@ namespace WebKitBrowser {
 
                         //<! this is a mandatory process and if its still active reset its bit in requiredProcesses.
                         //   If not we are not completely operational.
-                        if ((count < RequiredChildren) && (children.Current().IsActive() == true)) {
+                        if ((count < RequiredChildren) && (child.IsActive() == true)) {
                             requiredProcesses &= (~(1 << count));
                         }
+
+                        ++index;
                     }
                 }
             }
@@ -653,18 +619,11 @@ namespace WebKitBrowser {
         }
 
         uint32_t Processes(RPC::IStringIterator*& processnames) const override {
-            _adminLock.Lock();
-            if (_children.Count() < RequiredChildren) {
-                // Refresh the children list !!!
-                _children = Core::ProcessInfo::Iterator(_main.Id());
-            }
-            Core::ProcessInfo::Iterator children(_children);
-            _adminLock.Unlock();
+            const std::list<pid_t> children(Children(RefreshMode::INCOMPLETE));
 
             std::list<string> processes;
-            children.Reset();
-            while (children.Next() == true) {
-                processes.push_back(children.Current().Name());
+            for (const pid_t child : children) {
+                processes.push_back(Core::ProcessInfo(child).Name());
             }
 
             processnames = Core::ServiceType<RPC::StringIterator>::Create<RPC::IStringIterator>(processes);
@@ -676,14 +635,11 @@ namespace WebKitBrowser {
             uint32_t result = Core::ERROR_UNAVAILABLE;
             process = nullptr;
 
-            _adminLock.Lock();
-            Core::ProcessInfo::Iterator children(_children);
-            _adminLock.Unlock();
+            const std::list<pid_t> children(Children(RefreshMode::NEVER));
 
-            children.Reset();
-            while (children.Next() == true ) {
-                if (children.Current().Name() == processname ) {
-                    process = Core::ServiceType<ProcessMemoryObserverImpl>::Create<Exchange::IProcessMemory>(children.Current().Id());
+            for (const pid_t child : children) {
+                if (Core::ProcessInfo(child).Name() == processname ) {
+                    process = Core::ServiceType<ProcessMemoryObserverImpl>::Create<Exchange::IProcessMemory>(child);
                     result = Core::ERROR_NONE;
                     break;
                 }
@@ -698,14 +654,46 @@ namespace WebKitBrowser {
         END_INTERFACE_MAP
 
     private:
+        enum class RefreshMode : uint8_t {
+            NEVER,
+            INCOMPLETE,
+            ALWAYS
+        };
+
         inline bool IsStarting() const
         {
             return (_startTime == TimePoint::min()) || (SteadyClock::now() < _startTime);
         }
+        // Rebuilds the cached child PID list. Hold _adminLock when refreshing after construction.
+        void Refresh() const
+        {
+            Core::ProcessInfo::Iterator index(_main.Id());
+
+            _children.clear();
+
+            while (index.Next() == true) {
+                _children.push_back(index.Current().Id());
+            }
+        }
+        // Takes a snapshot under _adminLock so callers can inspect processes after releasing the lock.
+        std::list<pid_t> Children(const RefreshMode mode) const
+        {
+            _adminLock.Lock();
+
+            if ((mode == RefreshMode::ALWAYS) || ((mode == RefreshMode::INCOMPLETE) && (_children.size() < RequiredChildren))) {
+                Refresh();
+            }
+
+            std::list<pid_t> result(_children);
+
+            _adminLock.Unlock();
+
+            return (result);
+        }
 
     private:
         Core::ProcessInfo _main;
-        mutable Core::ProcessInfo::Iterator _children;
+        mutable std::list<pid_t> _children;
         TimePoint _startTime; // !< Reference for monitor
         mutable Core::CriticalSection _adminLock; // note IMemory could be used from multiple threads (plugins)!!
     };
