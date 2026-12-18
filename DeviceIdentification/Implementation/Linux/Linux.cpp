@@ -129,7 +129,7 @@ namespace Plugin {
                 Core::AdapterIterator adapter(interface);
                 return IsValidMAC(adapter);
             }
-            inline bool IsValidMAC(Core::AdapterIterator adapter)
+            inline bool IsValidMAC(const Core::AdapterIterator& adapter)
             {
                 bool valid = false;
                 if ((adapter.IsValid() == true) && ((valid = adapter.HasMAC()) == true)) {
